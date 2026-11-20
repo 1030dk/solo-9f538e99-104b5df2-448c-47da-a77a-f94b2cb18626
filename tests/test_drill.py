@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -32,6 +33,12 @@ DB = "lock_drill_test"
 def _provision() -> str:
     assert ADMIN_URL
     with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
+        # Connections left behind by the app under test would block the drop.
+        conn.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = %s AND pid <> pg_backend_pid()",
+            (DB,),
+        )
         conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
         try:
             conn.execute(f"CREATE ROLE {ROLE} LOGIN PASSWORD '{PASSWORD}'")
@@ -39,7 +46,8 @@ def _provision() -> str:
             pass
         conn.execute(f"CREATE DATABASE {DB} OWNER {ROLE}")
         conn.execute(f"GRANT CREATE, USAGE ON SCHEMA public TO {ROLE}")
-    return ADMIN_URL.replace("/postgres", f"/{DB}", 1)
+    parts = urlsplit(ADMIN_URL)
+    return urlunsplit(parts._replace(path=f"/{DB}"))
 
 
 @pytest.fixture(scope="session")

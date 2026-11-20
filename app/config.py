@@ -26,6 +26,10 @@ def _int_env(name: str, default: int) -> int:
         raise RuntimeError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+# Timeouts above this are rejected: a diagnosis round holds a database session.
+MAX_PLAN_TIMEOUT_SECONDS = 120.0
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -39,6 +43,10 @@ class Settings:
     refused_wait_seconds: float
     # Abandoned active drills are cleaned up after this many seconds.
     drill_ttl_seconds: float
+    # Default statement timeout for each diagnosis path (seconds).
+    plan_default_timeout_seconds: float
+    # Abandoned diagnosis rounds are cleaned up after this many seconds.
+    plan_ttl_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +60,8 @@ class Settings:
             release_wait_seconds=_float_env("RELEASE_WAIT_SECONDS", 10.0),
             refused_wait_seconds=_float_env("REFUSED_WAIT_SECONDS", 2.0),
             drill_ttl_seconds=_float_env("DRILL_TTL_SECONDS", 1800.0),
+            plan_default_timeout_seconds=_float_env("PLAN_DEFAULT_TIMEOUT_SECONDS", 5.0),
+            plan_ttl_seconds=_float_env("PLAN_TTL_SECONDS", 1800.0),
         )
 
 

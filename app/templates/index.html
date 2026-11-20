@@ -3,20 +3,199 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PostgreSQL 行锁演练台</title>
+<title>PostgreSQL 演练台</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="topbar">
-  <h1>PostgreSQL 行锁演练台</h1>
-  <p class="sub">UPDATE 被行锁挂住时，找出持锁会话并安全解除本次阻塞。所有数据来自真实数据库会话。</p>
+  <h1>PostgreSQL 演练台</h1>
+  <p class="sub">
+    同一个场景、两个演练：行锁阻塞时找出真实持锁者并安全解除；
+    同一条预备查询按服务名查部署记录时，比较通用计划与自定义计划在同一快照上的表现。
+    所有数据来自真实数据库会话。
+  </p>
+  <nav class="tabs">
+    <a href="#plan-drill">计划诊断</a>
+    <a href="#lock-drill">行锁演练</a>
+  </nav>
 </header>
 
 <main>
 {% if error %}<div class="banner banner-error" role="alert">{{ error }}</div>{% endif %}
 {% if message %}<div class="banner banner-ok" role="status">{{ message }}</div>{% endif %}
 
-<section class="panel actions">
+<!-- ==================== Plan diagnosis ==================== -->
+<section class="panel" id="plan-drill">
+  <div class="panel-head">
+    <h2>计划诊断（预备查询 · 通用计划 / 自定义计划）</h2>
+    {% if plan %}<span class="status status-{{ plan.status }}" id="plan-status-badge">{{ plan.status }}</span>{% endif %}
+  </div>
+  <p class="hint">
+    同一条预备查询按服务名查部署记录：大服务与小服务的数据量相差很大，同一条语句可能得到完全不同的计划。
+    一轮诊断只占用<strong>一个</strong>数据库会话，并在其中固定一个快照。
+  </p>
+
+  <form method="post" action="/plans/start" class="plan-form">
+    <label>
+      <span>服务</span>
+      <select name="service" id="plan-service" required>
+        {% for item in services %}
+        <option value="{{ item.name }}" {% if plan and plan.service == item.name %}selected{% endif %}>
+          {{ item.name }}（当前 {{ item.records }} 条部署记录）
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      <span>通用计划超时（秒）</span>
+      <input type="number" name="generic_timeout" step="0.01" min="0.01" max="120"
+             value="{{ plan.generic_timeout if plan else default_plan_timeout }}" required>
+    </label>
+    <label>
+      <span>自定义计划超时（秒）</span>
+      <input type="number" name="custom_timeout" step="0.01" min="0.01" max="120"
+             value="{{ plan.custom_timeout if plan else default_plan_timeout }}" required>
+    </label>
+    <button type="submit" class="btn btn-primary">开始诊断（先跑通用计划）</button>
+  </form>
+  <p class="hint">
+    开始后立即在样例表上实跑通用计划；随后可在两路之间提交一条样例部署，再点“继续”
+    跑自定义计划。两路始终读取同一个快照，本轮提交的样例部署要到下一轮才会进入测量。
+  </p>
+
+  {% if plan %}
+  {% set p = plan %}
+  <section class="plan-round" id="plan-round"
+           data-plan-id="{{ p.id }}"
+           data-plan-token="{{ plan_token or '' }}"
+           data-plan-status="{{ p.status }}">
+    <div class="panel-head">
+      <h3>第 {{ p.round }} 轮诊断 <span class="mono small">#{{ p.id[:8] }}</span></h3>
+      <span class="status status-{{ p.status }}" id="plan-status-badge-2">{{ p.status }}</span>
+    </div>
+    <dl class="kv plan-meta">
+      <dt>服务</dt><dd class="mono">{{ p.service }}</dd>
+      <dt>快照</dt>
+      <dd class="mono">
+        <span id="plan-snapshot-id">{{ p.snapshot.id or '—' }}</span>
+        · 该服务 <span id="plan-snapshot-service">{{ p.snapshot.service_records if p.snapshot.service_records is not none else '—' }}</span> 条
+        · 全表 <span id="plan-snapshot-total">{{ p.snapshot.total_records if p.snapshot.total_records is not none else '—' }}</span> 条
+      </dd>
+      <dt>预备语句</dt><dd class="mono small">{{ p.prepared_name }}(text) — {{ p.query.replace('\n', ' ') }}</dd>
+      <dt>会话 PID</dt><dd class="mono" id="plan-session-pid">{{ p.session.pid or '—' }}</dd>
+      <dt>会话状态</dt>
+      <dd id="plan-session-state">
+        {% if p.session.alive %}<span class="tag tag-ok">存活</span> {{ p.session.state or '' }}
+        {% else %}<span class="tag">已释放</span>{% endif %}
+      </dd>
+      <dt>释放</dt>
+      <dd id="plan-session-release">
+        {% if p.session.released_at %}
+          <span class="mono">{{ p.session.released_at }}</span>
+          · {{ p.session.release_reason }}
+          {% if p.session.release_verified %}<span class="tag tag-ok">数据库确认已释放</span>
+          {% else %}<span class="tag tag-warn">尚未确认</span>{% endif %}
+        {% else %}—{% endif %}
+      </dd>
+    </dl>
+
+    {% if p.error %}<div class="banner banner-error">本轮错误：{{ p.error }}</div>{% endif %}
+    {% if p.ended_reason %}
+    <p class="meta">{% if p.ended_at %}<span class="mono">{{ p.ended_at }}</span> · {% endif %}{{ p.ended_reason }}</p>
+    {% endif %}
+
+    <div class="grid plan-grid">
+      {% for key, title in [('generic', '通用计划'), ('custom', '自定义计划')] %}
+      {% set path = p[key] %}
+      <article class="card card-plan {{ 'card-timeout' if path and path.status == 'timeout' }}" id="plan-{{ key }}-card">
+        <h3>{{ title }}
+          {% if path %}
+            {% if path.status == 'ok' %}<span class="tag tag-ok">已执行</span>
+            {% elif path.status == 'timeout' %}<span class="tag tag-bad">超时</span>
+            {% elif path.status == 'cancelled' %}<span class="tag tag-warn">已取消</span>
+            {% else %}<span class="tag tag-bad">出错</span>{% endif %}
+          {% else %}<span class="tag">未执行</span>{% endif %}
+        </h3>
+        <dl class="kv">
+          <dt>超时设定</dt>
+          <dd class="mono">{{ p.generic_timeout if key == 'generic' else p.custom_timeout }} 秒</dd>
+          <dt>强制计划模式</dt>
+          <dd class="mono">{{ path.plan_mode if path else ('generic' if key == 'generic' else 'custom') }}
+            {% if path and path.plan_mode_verified %}<span class="tag tag-ok">计数确认</span>{% endif %}
+          </dd>
+          <dt>状态</dt><dd id="plan-{{ key }}-status">{{ path.status if path else '未执行' }}</dd>
+          {% if path and path.status == 'ok' %}
+          <dt>返回行数</dt><dd class="mono" id="plan-{{ key }}-rows">{{ path.returned_rows }}</dd>
+          <dt>与快照一致</dt>
+          <dd>{% if path.snapshot_rows_match %}<span class="tag tag-ok">是（快照内 {{ path.snapshot_service_records }} 条）</span>
+              {% else %}<span class="tag tag-warn">否</span>{% endif %}</dd>
+          <dt>共享缓冲区</dt>
+          <dd class="mono">命中 <span id="plan-{{ key }}-hit">{{ path.shared_hit_blocks }}</span> 块
+            · 读取 <span id="plan-{{ key }}-read">{{ path.shared_read_blocks }}</span> 块</dd>
+          <dt>执行 / 规划</dt><dd class="mono">{{ path.execution_ms }} ms / {{ path.planning_ms }} ms</dd>
+          <dt>快照不变</dt>
+          <dd>{% if path.snapshot_unchanged %}<span class="tag tag-ok">是</span>{% else %}<span class="tag tag-bad">否</span>{% endif %}</dd>
+          {% elif path %}
+          <dt>说明</dt><dd class="sql">{{ path.error or '—' }}</dd>
+          {% endif %}
+        </dl>
+        {% if path and path.plan_text %}
+        <details class="plan-detail" {% if path.status == 'timeout' %}open{% endif %}>
+          <summary>实际执行计划</summary>
+          <pre class="plan-pre mono" id="plan-{{ key }}-text">{{ path.plan_text }}</pre>
+        </details>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+
+    {% if p.sample %}
+    <div class="banner banner-warn" id="plan-sample-note">
+      已提交样例部署 <span class="mono">{{ p.sample.version }}</span>（部署 ID {{ p.sample.id }}，提交时间 {{ p.sample.submitted_at }}）：
+      提交后该服务共 <strong class="mono">{{ p.sample.count_after }}</strong> 条记录；
+      本轮快照内仍为 <span class="mono">{{ p.sample.snapshot_service_records }}</span> 条，
+      因此这条记录<strong>不会</strong>进入本轮任何一路测量，将在下一轮进入。
+    </div>
+    {% endif %}
+
+    {% if p.can_continue or p.can_sample %}
+    <div class="controls">
+      {% if p.can_sample %}
+      <form method="post" action="/plans/{{ p.id }}/sample" class="inline">
+        <input type="hidden" name="token" value="{{ plan_token }}">
+        <button type="submit" class="btn">向 {{ p.service }} 提交一条样例部署</button>
+      </form>
+      {% endif %}
+      {% if p.can_continue %}
+      <form method="post" action="/plans/{{ p.id }}/continue" class="inline">
+        <input type="hidden" name="token" value="{{ plan_token }}">
+        <button type="submit" class="btn btn-primary">继续跑自定义计划</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if p.can_cancel %}
+    <div class="controls">
+      <form method="post" action="/plans/{{ p.id }}/cancel" class="inline"
+            onsubmit="return confirm('取消本轮会结束该轮的数据库会话并释放快照；已提交的样例部署会保留。继续？');">
+        <input type="hidden" name="token" value="{{ plan_token }}">
+        <button type="submit" class="btn btn-danger">取消本轮并释放会话</button>
+      </form>
+    </div>
+    {% endif %}
+  </section>
+  {% else %}
+  <p class="empty-hint hint">当前没有计划诊断轮次。选择服务并设定两路超时后即可开始。</p>
+  {% endif %}
+</section>
+
+<!-- ==================== Row-lock drill ==================== -->
+<section class="panel actions" id="lock-drill">
+  <div>
+    <h2>行锁演练</h2>
+    <p class="hint">UPDATE 被行锁挂住时，找出持锁会话并只解除本次阻塞。</p>
+  </div>
   <form method="post" action="/drill/start" class="inline">
     <button type="submit" class="btn btn-primary">开始新一轮演练</button>
   </form>
@@ -161,13 +340,34 @@
 </section>
 {% else %}
 <section class="panel empty">
-  <p>当前没有进行中的演练。点击“开始新一轮演练”会在真实数据库中创建一个持锁事务，并在另一连接发起受阻的 UPDATE。</p>
+  <p>当前没有进行中的行锁演练。点击“开始新一轮演练”会在真实数据库中创建一个持锁事务，并在另一连接发起受阻的 UPDATE。</p>
 </section>
 {% endif %}
 
-{% if recent %}
+{% if recent or recent_plans %}
 <section class="panel">
-  <h2>最近演练</h2>
+  <h2>最近记录</h2>
+  {% if recent_plans %}
+  <h3 class="sub-head">计划诊断</h3>
+  <table class="tbl">
+    <thead><tr><th>轮次</th><th>创建</th><th>服务</th><th>通用计划</th><th>自定义计划</th><th>状态</th><th></th></tr></thead>
+    <tbody>
+    {% for r in recent_plans %}
+      <tr>
+        <td>#{{ r.round }} <span class="mono small">{{ r.id[:8] }}</span></td>
+        <td class="mono">{{ r.created_at }}</td>
+        <td class="mono">{{ r.service }}</td>
+        <td>{% if r.generic %}{{ r.generic.status }}{% if r.generic.returned_rows is not none %} · {{ r.generic.returned_rows }} 行{% endif %}{% else %}—{% endif %}</td>
+        <td>{% if r.custom %}{{ r.custom.status }}{% if r.custom.returned_rows is not none %} · {{ r.custom.returned_rows }} 行{% endif %}{% else %}—{% endif %}</td>
+        <td><span class="status status-{{ r.status }}">{{ r.status }}</span></td>
+        <td><a href="/plans/{{ r.id }}">查看</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% if recent %}
+  <h3 class="sub-head">行锁演练</h3>
   <table class="tbl">
     <thead><tr><th>轮次</th><th>创建</th><th>持锁 PID</th><th>受阻 PID</th><th>状态</th><th>判定</th><th></th></tr></thead>
     <tbody>
@@ -184,6 +384,7 @@
     {% endfor %}
     </tbody>
   </table>
+  {% endif %}
 </section>
 {% endif %}
 </main>
